@@ -22,6 +22,7 @@ class PaperRow:
     authors: List[str]
     review_scores: List[float]
     link: str
+    decision: str
 
 
 def _prompt_credentials() -> Tuple[Optional[str], Optional[str]]:
@@ -220,6 +221,35 @@ def _get_all_official_reviews(api2_client, api1_client, group_id: str):
     return []
 
 
+def _get_all_decisions(api2_client, api1_client, group_id: str) -> List[Any]:
+    """Return list of decision notes, if the venue exposes a global Decision invitation."""
+
+    invitations = [
+        f"{group_id}/-/Decision",
+        f"{group_id}/-/Meta_Review",  # some venues embed decision in meta review
+    ]
+
+    if api2_client is not None:
+        for inv in invitations:
+            try:
+                notes = list(api2_client.get_all_notes(invitation=inv))
+                if notes:
+                    return notes
+            except Exception:
+                pass
+
+    if api1_client is not None:
+        for inv in invitations:
+            try:
+                notes = list(api1_client.get_all_notes(invitation=inv))
+                if notes:
+                    return notes
+            except Exception:
+                pass
+
+    return []
+
+
 def _scores_by_forum_from_review_notes(reviews: Iterable[Any]) -> Dict[str, List[float]]:
     scores_by_forum: Dict[str, List[float]] = {}
     for review in reviews:
@@ -235,7 +265,23 @@ def _scores_by_forum_from_review_notes(reviews: Iterable[Any]) -> Dict[str, List
     return scores_by_forum
 
 
-def _scores_by_forum_from_forums(api2_client, api1_client, forums: Iterable[str]) -> Dict[str, List[float]]:
+def _decision_by_forum_from_notes(notes: Iterable[Any]) -> Dict[str, str]:
+    decision_by_forum: Dict[str, str] = {}
+    for note in notes:
+        forum = _note_forum(note)
+        if not forum or forum in decision_by_forum:
+            continue
+        content = _note_content(note)
+        decision_val = _content_get(content, "decision", "")
+        decision_text = str(decision_val).strip() if decision_val is not None else ""
+        if decision_text:
+            decision_by_forum[forum] = decision_text
+    return decision_by_forum
+
+
+def _forum_data_from_forums(
+    api2_client, api1_client, forums: Iterable[str]
+) -> Tuple[Dict[str, List[float]], Dict[str, str]]:
     """Fallback path: fetch each forum thread and extract numeric `rating` values.
 
     Many venues (including ICLR 2026 at the moment) store reviews as per-paper replies
@@ -243,7 +289,25 @@ def _scores_by_forum_from_forums(api2_client, api1_client, forums: Iterable[str]
     """
 
     scores_by_forum: Dict[str, List[float]] = {}
-    for forum in forums:
+    decision_by_forum: Dict[str, str] = {}
+
+    forum_list = list(forums)
+
+    use_tqdm = sys.stderr.isatty()
+    tqdm_iter = None
+    if use_tqdm:
+        try:
+            from tqdm import tqdm  # type: ignore
+
+            tqdm_iter = tqdm
+        except Exception:
+            tqdm_iter = None
+
+    iterable = forum_list
+    if tqdm_iter is not None:
+        iterable = tqdm_iter(forum_list, total=len(forum_list), desc="Fetching forum replies")
+
+    for idx, forum in enumerate(iterable, start=1):
         if not forum:
             continue
 
@@ -264,13 +328,26 @@ def _scores_by_forum_from_forums(api2_client, api1_client, forums: Iterable[str]
 
         for n in notes:
             content = _note_content(n)
+
+            # Decision (if present)
+            if forum not in decision_by_forum:
+                decision_val = _content_get(content, "decision", "")
+                decision_text = str(decision_val).strip() if decision_val is not None else ""
+                if decision_text:
+                    decision_by_forum[forum] = decision_text
+
             rating_val = _content_get(content, "rating", None)
             score = _extract_numeric_rating(rating_val)
             if score is None:
                 continue
             scores_by_forum.setdefault(forum, []).append(score)
 
-    return scores_by_forum
+        # Basic progress indicator when tqdm isn't available.
+        if tqdm_iter is None and idx % 50 == 0:
+            rated = sum(1 for v in scores_by_forum.values() if v)
+            print(f"Processed {idx}/{len(forum_list)} forums; ratings found for {rated} papers", file=sys.stderr)
+
+    return scores_by_forum, decision_by_forum
 
 
 def _note_content(note) -> Dict[str, Any]:
@@ -300,9 +377,17 @@ def scrape(group_id: str) -> List[PaperRow]:
     # per-forum fetching (slower but correct for venues with per-paper invitations).
     reviews = _get_all_official_reviews(api2_client, api1_client, group_id)
     scores_by_forum = _scores_by_forum_from_review_notes(reviews)
-    if not scores_by_forum:
+
+    decisions = _get_all_decisions(api2_client, api1_client, group_id)
+    decision_by_forum = _decision_by_forum_from_notes(decisions)
+
+    if not scores_by_forum or not decision_by_forum:
         forums = [str(_note_forum(n) or getattr(n, "id", "")) for n in submissions]
-        scores_by_forum = _scores_by_forum_from_forums(api2_client, api1_client, forums)
+        scores_fallback, decisions_fallback = _forum_data_from_forums(api2_client, api1_client, forums)
+        if not scores_by_forum:
+            scores_by_forum = scores_fallback
+        if not decision_by_forum:
+            decision_by_forum = decisions_fallback
 
     rows: List[PaperRow] = []
     for note in submissions:
@@ -313,6 +398,10 @@ def scrape(group_id: str) -> List[PaperRow]:
 
         forum = _note_forum(note) or getattr(note, "id", None)
         review_scores = scores_by_forum.get(str(forum), []) if forum else []
+
+        decision = ""
+        if forum:
+            decision = decision_by_forum.get(str(forum), "")
 
         link = ""
         if forum:
@@ -325,6 +414,7 @@ def scrape(group_id: str) -> List[PaperRow]:
                 authors=authors,
                 review_scores=review_scores,
                 link=link,
+                decision=decision,
             )
         )
 
@@ -349,9 +439,17 @@ def scrape_limited(group_id: str, *, max_papers: Optional[int], max_reviews: Opt
     reviews = list(islice(reviews_iter, max_reviews)) if max_reviews else list(reviews_iter)
 
     scores_by_forum = _scores_by_forum_from_review_notes(reviews)
-    if not scores_by_forum:
+
+    decisions = _get_all_decisions(api2_client, api1_client, group_id)
+    decision_by_forum = _decision_by_forum_from_notes(decisions)
+
+    if not scores_by_forum or not decision_by_forum:
         forums = [str(_note_forum(n) or getattr(n, "id", "")) for n in submissions]
-        scores_by_forum = _scores_by_forum_from_forums(api2_client, api1_client, forums)
+        scores_fallback, decisions_fallback = _forum_data_from_forums(api2_client, api1_client, forums)
+        if not scores_by_forum:
+            scores_by_forum = scores_fallback
+        if not decision_by_forum:
+            decision_by_forum = decisions_fallback
 
     rows: List[PaperRow] = []
     for note in submissions:
@@ -367,6 +465,10 @@ def scrape_limited(group_id: str, *, max_papers: Optional[int], max_reviews: Opt
         if forum:
             link = f"https://openreview.net/forum?id={forum}"
 
+        decision = ""
+        if forum:
+            decision = decision_by_forum.get(str(forum), "")
+
         rows.append(
             PaperRow(
                 title=title,
@@ -374,6 +476,7 @@ def scrape_limited(group_id: str, *, max_papers: Optional[int], max_reviews: Opt
                 authors=authors,
                 review_scores=review_scores,
                 link=link,
+                decision=decision,
             )
         )
 
@@ -386,6 +489,7 @@ def write_csv(rows: List[PaperRow], out_path: str) -> None:
         "abstract",
         "authors",
         "link",
+        "decision",
         "review_scores",
         "review_avg",
         "review_max",
@@ -404,6 +508,7 @@ def write_csv(rows: List[PaperRow], out_path: str) -> None:
                     "abstract": row.abstract,
                     "authors": "; ".join(row.authors),
                     "link": row.link,
+                    "decision": row.decision,
                     "review_scores": "; ".join(
                         str(int(s)) if float(s).is_integer() else str(s) for s in row.review_scores
                     ),

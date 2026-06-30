@@ -5,6 +5,7 @@ Scrape OpenReview (ICLR 2026 by default) into a CSV with:
 - Abstract
 - Authors
 - Link
+- Decision (if present)
 - Review scores (rating) + avg/max/std
 
 ## Setup
